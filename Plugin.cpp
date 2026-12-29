@@ -2,8 +2,21 @@
 using APF = juce::AudioParameterFloat;
 using APC = juce::AudioParameterChoice;
 
-static const char* ids[] = { "tune", "clarity", "comp", "reverb", "delay", "grit" };
-static const char* names[] = { "Tune", "Klarheit", "Kompression", "Hall", "Echo", "Rauheit" };
+static const char* ids[] = { "tune", "clarity", "comp", "reverb", "delay", "grit",
+                             "body", "gate", "double", "phone", "pitch", "volume" };
+static const char* names[] = { "Tune", "Klarheit", "Kompression", "Hall", "Echo", "Rauheit",
+                               "Tiefen", "Noise Gate", "Dopplung", "Telefon", "Stimmlage", "Pegel" };
+
+// Sofort-Presets (ohne KI), Reihenfolge wie ids, ohne Pegel
+struct Preset { const char* name; float v[11]; };
+static const Preset presets[] = {
+    { "Natur",   { .15f,.50f,.40f,.15f,.00f,.00f,.50f,.20f,.00f,.00f,.50f } },
+    { "Trap",    { 1.0f,.65f,.70f,.35f,.35f,.15f,.45f,.35f,.30f,.00f,.50f } },
+    { "Pop",     { .55f,.70f,.65f,.35f,.20f,.05f,.50f,.25f,.45f,.00f,.50f } },
+    { "Lo-Fi",   { .40f,.30f,.60f,.30f,.25f,.50f,.55f,.20f,.00f,.55f,.50f } },
+    { "Telefon", { .20f,.50f,.60f,.00f,.00f,.25f,.50f,.20f,.00f,1.0f,.50f } },
+    { "Reset",   { .00f,.50f,.00f,.00f,.00f,.00f,.50f,.00f,.00f,.00f,.50f } },
+};
 
 // Stil-Tabelle: Suchwort + Werte 0..1 (Reihenfolge wie oben, -1 = unveraendert)
 struct Style { const char* word; float v[6]; };
@@ -33,8 +46,8 @@ public:
     static juce::AudioProcessorValueTreeState::ParameterLayout layout()
     {
         juce::AudioProcessorValueTreeState::ParameterLayout l;
-        for (int i = 0; i < 6; ++i)
-            l.add (std::make_unique<APF> (juce::ParameterID { ids[i], 1 }, names[i], 0.0f, 1.0f, i == 1 ? 0.5f : 0.0f));
+        for (int i = 0; i < 12; ++i)
+            l.add (std::make_unique<APF> (juce::ParameterID { ids[i], 1 }, names[i], 0.0f, 1.0f, (i == 1 || i == 6 || i >= 10) ? 0.5f : 0.0f));
         l.add (std::make_unique<APC> (juce::ParameterID { "key", 1 }, "Tonart",
                juce::StringArray { "C","C#","D","D#","E","F","F#","G","G#","A","A#","B" }, 0));
         l.add (std::make_unique<APC> (juce::ParameterID { "scale", 1 }, "Skala",
@@ -49,7 +62,8 @@ public:
         sr = rate;
         juce::dsp::ProcessSpec spec { rate, (juce::uint32) block, 2 };
         lowCut.prepare (spec); shelf.prepare (spec); compressor.prepare (spec); reverb.prepare (spec);
-        *lowCut.state = juce::dsp::IIR::ArrayCoefficients<float>::makeHighPass (rate, 90.0f);
+        body.prepare (spec); lowPass.prepare (spec); chorus.prepare (spec);
+        env = 0.0f; gateGain = 1.0f;
         compressor.setAttack (5.0f); compressor.setRelease (120.0f);
         shiftBuf.setSize (2, 1 << 15); shiftBuf.clear();
         echoBuf.setSize (2, (int) (rate * 0.33)); echoBuf.clear();
@@ -106,15 +120,26 @@ public:
         const int n = buffer.getNumSamples(), chans = juce::jmin (2, buffer.getNumChannels());
         const float tune = get ("tune"), clarity = get ("clarity"), comp = get ("comp"),
                     rev = get ("reverb"), echo = get ("delay"), grit = get ("grit");
+        const float gate = get ("gate"), doubling = get ("double"), phone = get ("phone");
+        const float semi = std::round ((get ("pitch") - 0.5f) * 24.0f);
+        const float transpose = std::pow (2.0f, semi / 12.0f);
+        const bool shifting = tune > 0.01f || semi != 0.0f;
+        const float threshold = juce::Decibels::decibelsToGain (-60.0f + 30.0f * gate);
+        if (tune <= 0.01f) ratio = target = 1.0f;
         const float window = (float) sr * 0.03f;
         const float glide = 1.0f - std::exp (-1.0f / ((float) sr * (0.001f + (1.0f - tune) * 0.15f)));
         const int mask = shiftBuf.getNumSamples() - 1;
 
         for (int s = 0; s < n; ++s)
         {
+            float level = 0.0f;
+            for (int c = 0; c < chans; ++c) level = juce::jmax (level, std::abs (buffer.getSample (c, s)));
+            env = juce::jmax (level, env * 0.999f);
+            gateGain += ((gate <= 0.01f || env > threshold ? 1.0f : 0.0f) - gateGain) * 0.003f;
             float mono = 0.0f;
             for (int c = 0; c < chans; ++c)
             {
+                buffer.setSample (c, s, buffer.getSample (c, s) * gateGain);
                 shiftBuf.setSample (c, write, buffer.getSample (c, s));
                 mono += buffer.getSample (c, s) / (float) chans;
             }
@@ -122,10 +147,10 @@ public:
             if ((++count & 511) == 0 && tune > 0.01f) updateTarget (tune);
 
             ratio += (target - ratio) * glide;
-            phase += (1.0f - ratio) / window;
+            phase += (1.0f - ratio * transpose) / window;
             phase -= std::floor (phase);
 
-            if (tune > 0.01f)
+            if (shifting)
                 for (int c = 0; c < chans; ++c)
                 {
                     float out = 0.0f;
@@ -148,12 +173,23 @@ public:
         juce::dsp::ProcessContextReplacing<float> ctx (block);
         *shelf.state = juce::dsp::IIR::ArrayCoefficients<float>::makeHighShelf (sr, 4000.0f, 0.7f,
                          juce::Decibels::decibelsToGain ((clarity - 0.5f) * 16.0f));
+        using AC = juce::dsp::IIR::ArrayCoefficients<float>;
+        *lowCut.state = AC::makeHighPass (sr, 90.0f * std::pow (500.0f / 90.0f, phone));
+        *lowPass.state = AC::makeLowPass (sr, juce::jmin ((float) sr * 0.45f, 20000.0f * std::pow (0.15f, phone)));
+        *body.state = AC::makeLowShelf (sr, 200.0f, 0.7f,
+                        juce::Decibels::decibelsToGain ((get ("body") - 0.5f) * 16.0f));
         lowCut.process (ctx);
+        lowPass.process (ctx);
+        body.process (ctx);
         shelf.process (ctx);
         compressor.setThreshold (-30.0f * comp);
         compressor.setRatio (1.0f + 5.0f * comp);
         compressor.process (ctx);
         buffer.applyGain (juce::Decibels::decibelsToGain (10.0f * comp));
+
+        chorus.setRate (0.3f); chorus.setDepth (0.15f); chorus.setCentreDelay (20.0f);
+        chorus.setFeedback (0.0f); chorus.setMix (doubling * 0.5f);
+        chorus.process (ctx);
 
         const float drive = 1.0f + 6.0f * grit;
         for (int s = 0; s < n; ++s)
@@ -171,6 +207,7 @@ public:
 
         reverb.setParameters ({ 0.6f, 0.5f, rev * 0.35f, 0.7f, 1.0f, 0.0f });
         reverb.process (ctx);
+        buffer.applyGain (juce::Decibels::decibelsToGain ((get ("volume") - 0.5f) * 24.0f));
     }
 
     juce::AudioProcessorEditor* createEditor() override;
@@ -195,7 +232,9 @@ public:
 
 private:
     using Filter = juce::dsp::ProcessorDuplicator<juce::dsp::IIR::Filter<float>, juce::dsp::IIR::Coefficients<float>>;
-    Filter lowCut, shelf;
+    Filter lowCut, shelf, body, lowPass;
+    juce::dsp::Chorus<float> chorus;
+    float env = 0.0f, gateGain = 1.0f;
     juce::dsp::Compressor<float> compressor;
     juce::dsp::Reverb reverb;
     juce::AudioBuffer<float> shiftBuf, echoBuf;
@@ -205,16 +244,57 @@ private:
     float phase = 0.0f, ratio = 1.0f, target = 1.0f, lowest = 1.0f;
 };
 
+class Look : public juce::LookAndFeel_V4
+{
+public:
+    const juce::Colour panel { 0xff1c1e26 }, accent { 0xff7cf2c4 };
+    Look()
+    {
+        setColour (juce::TextEditor::backgroundColourId, panel);
+        setColour (juce::ComboBox::backgroundColourId, panel);
+        setColour (juce::TextButton::buttonColourId, panel);
+        setColour (juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);
+        setColour (juce::ComboBox::outlineColourId, juce::Colours::transparentBlack);
+        setColour (juce::TextEditor::focusedOutlineColourId, accent);
+    }
+    void drawRotarySlider (juce::Graphics& g, int x, int y, int w, int h, float pos,
+                           float from, float to, juce::Slider&) override
+    {
+        const auto area = juce::Rectangle<int> (x, y, w, h).toFloat();
+        const float r = juce::jmin (area.getWidth(), area.getHeight()) * 0.5f - 6.0f;
+        juce::Path back, value;
+        back.addCentredArc (area.getCentreX(), area.getCentreY(), r, r, 0.0f, from, to, true);
+        value.addCentredArc (area.getCentreX(), area.getCentreY(), r, r, 0.0f, from, from + pos * (to - from), true);
+        const juce::PathStrokeType stroke (5.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded);
+        g.setColour (panel.brighter (0.2f));  g.strokePath (back, stroke);
+        g.setColour (accent);                 g.strokePath (value, stroke);
+        g.setColour (juce::Colours::white);
+        g.setFont (15.0f);
+        g.drawText (juce::String (juce::roundToInt (pos * 100.0f)), area, juce::Justification::centred);
+    }
+};
+
 class Editor : public juce::AudioProcessorEditor
 {
 public:
     explicit Editor (Proc& p) : AudioProcessorEditor (p), proc (p)
     {
+        setLookAndFeel (&look);
+        for (int i = 0; i < 6; ++i)
+        {
+            buttons[i].setButtonText (presets[i].name);
+            buttons[i].onClick = [this, i]
+            {
+                for (int k = 0; k < 11; ++k) setValue (ids[k], presets[i].v[k]);
+                info.setText (juce::String ("Preset: ") + presets[i].name, juce::dontSendNotification);
+            };
+            addAndMakeVisible (buttons[i]);
+        }
         addAndMakeVisible (input);
         input.setTextToShowWhenEmpty ("z.B. wie Lil Peep, mehr Hall  (Enter)", juce::Colours::grey);
         input.onReturnKey = [this] { apply(); };
         addAndMakeVisible (info);
-        for (int i = 0; i < 6; ++i)
+        for (int i = 0; i < 12; ++i)
         {
             auto& k = knobs[i];
             addAndMakeVisible (k);
@@ -227,21 +307,34 @@ public:
         }
         setupBox (keyBox, "key", keyAttach);
         setupBox (scaleBox, "scale", scaleAttach);
-        setSize (600, 260);
+        setSize (720, 450);
     }
 
-    void paint (juce::Graphics& g) override { g.fillAll (juce::Colour (0xff24132b)); }
+    ~Editor() override { setLookAndFeel (nullptr); }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (juce::Colour (0xff111218));
+        g.setColour (look.accent);
+        g.setFont (22.0f);
+        g.drawText ("STIMMLABOR", 24, 14, 300, 30, juce::Justification::centredLeft);
+        g.setColour (look.panel.withAlpha (0.5f));
+        g.fillRoundedRectangle (16.0f, 180.0f, 688.0f, 124.0f, 12.0f);
+        g.fillRoundedRectangle (16.0f, 312.0f, 688.0f, 124.0f, 12.0f);
+    }
 
     void resized() override
     {
-        input.setBounds (20, 20, 560, 34);
-        keyBox.setBounds (20, 66, 80, 26);
-        scaleBox.setBounds (110, 66, 90, 26);
-        info.setBounds (210, 66, 370, 26);
-        for (int i = 0; i < 6; ++i)
+        keyBox.setBounds (504, 16, 80, 28);
+        scaleBox.setBounds (594, 16, 102, 28);
+        input.setBounds (24, 58, 672, 38);
+        for (int i = 0; i < 6; ++i) buttons[i].setBounds (24 + i * 113, 108, 107, 30);
+        info.setBounds (24, 146, 672, 24);
+        for (int i = 0; i < 12; ++i)
         {
-            knobs[i].setBounds (20 + i * 94, 110, 90, 100);
-            labels[i].setBounds (20 + i * 94, 215, 90, 24);
+            const int x = 24 + (i % 6) * 112, y = 186 + (i / 6) * 132;
+            knobs[i].setBounds (x, y, 112, 90);
+            labels[i].setBounds (x, y + 90, 112, 22);
         }
     }
 
@@ -259,8 +352,9 @@ private:
     {
         const juce::String rules = "You set a vocal effect chain. The user names an artist (any country, "
             "including German rap and pop such as Cro or Apache 207) or a sound. "
-            "Reply with JSON only: {\"tune\":x,\"clarity\":x,\"comp\":x,\"reverb\":x,\"delay\":x,\"grit\":x}, "
-            "each 0 to 1. tune: pitch correction strength. clarity: 0.5 is neutral treble. "
+            "Reply with JSON only: {\"tune\":x,\"clarity\":x,\"comp\":x,\"reverb\":x,\"delay\":x,\"grit\":x,\"body\":x,\"gate\":x,\"double\":x,\"phone\":x,\"pitch\":x}, "
+            "each 0 to 1. tune: pitch correction strength. clarity: 0.5 is neutral treble. body: 0.5 is neutral bass. double: vocal doubling. phone: telephone filter. "
+            "pitch: transposition, keep 0.5 unless the user asks for a higher or deeper voice. "
             "If the user only asks for a change, start from the current values they are given.";
         const auto body = "{\"system_instruction\":{\"parts\":[{\"text\":" + juce::JSON::toString (juce::var (rules))
                         + "}]},\"contents\":[{\"parts\":[{\"text\":" + juce::JSON::toString (juce::var (wish)) + "}]}]}";
@@ -338,12 +432,14 @@ private:
                       juce::dontSendNotification);
     }
 
+    Look look;
+    juce::TextButton buttons[6];
     Proc& proc;
     juce::TextEditor input;
-    juce::Label info, labels[6];
-    juce::Slider knobs[6];
+    juce::Label info, labels[12];
+    juce::Slider knobs[12];
     juce::ComboBox keyBox, scaleBox;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attach[6];
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attach[12];
     std::unique_ptr<BoxAttach> keyAttach, scaleAttach;
 };
 
